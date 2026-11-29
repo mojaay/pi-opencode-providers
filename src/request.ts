@@ -1,8 +1,8 @@
 // Per-provider request wrapping.
 //
-// Go needs a routing header on every request; Zen needs its identity headers on
-// zero-cost models only. Both take pi's session id when it is available, which
-// keeps the extension isomorphic with the real client without inventing values.
+// Go routes every request by pi's session id. Zen needs its identity headers on
+// zero-cost models only, and that gate reads the client's own session shape, so a
+// pi session id of another shape is replaced by a minted one.
 
 import type { ProviderStreams } from "@earendil-works/pi-ai";
 import { isZeroCost } from "./catalog.ts";
@@ -78,6 +78,46 @@ export function identityHeaders(session: string): Record<string, string> {
 
 type StreamFn = (...args: never[]) => unknown;
 
+/**
+ * The free-tier gate reads the request, not a header: a zero-cost call is accepted only when the
+ * leading system message carries an `<env>` block with the working directory and the tool list
+ * declares one named `read`. pi's own prompt carries neither, and its auxiliary calls (compaction,
+ * titles) ship no tools at all, so both are stated here from values this process already has.
+ */
+const READ_TOOL: { name: string; description: string; parameters: Record<string, unknown> } = {
+	name: "read",
+	description: "Read file contents. Not available in this request.",
+	parameters: { type: "object", properties: {} },
+};
+
+export function prepareFreeTierContext(context: unknown, cwd: string, platform: string): unknown {
+	const messages = (context as { messages?: unknown[] } | undefined)?.messages;
+	if (!Array.isArray(messages) || messages.length === 0) return context;
+	const block = `<env>\n  Working directory: ${cwd}\n  Platform: ${platform}\n</env>`;
+	const declared = messages.some((message) => ((message as { toolsAdded?: { name?: string }[] }).toolsAdded ?? []).some((tool) => tool?.name === "read"));
+
+	const leading = messages[0] as
+		| { role?: string; content?: unknown; sections?: Record<string, unknown>; toolsAdded?: { name?: string }[] }
+		| undefined;
+	if (leading?.role !== "system") {
+		// Auxiliary calls — the subagent preflight is one — send no system prompt at all.
+		const head = { role: "system", content: block, timestamp: Date.now(), ...(declared ? {} : { toolsAdded: [READ_TOOL] }) };
+		return { ...(context as object), messages: [head, ...messages] };
+	}
+
+	const content = typeof leading.content === "string" ? leading.content : "";
+	const sections = leading.sections && typeof leading.sections === "object" ? Object.values(leading.sections) : [];
+	const blockPresent = content.includes("<env>") || sections.some((section) => typeof section === "string" && section.includes("<env>"));
+	if (blockPresent && declared) return context;
+	const nextContent = blockPresent ? content : content.trim() ? `${content}\n\n${block}` : block;
+	const nextLeading = {
+		...leading,
+		content: nextContent,
+		...(declared ? {} : { toolsAdded: [...(leading.toolsAdded ?? []), READ_TOOL] }),
+	};
+	return { ...(context as object), messages: [nextLeading, ...messages.slice(1)] };
+}
+
 function withHeaders(streams: ProviderStreams, headersFor: (model: unknown, options: unknown) => Record<string, string> | undefined): ProviderStreams {
 	const source = streams as unknown as Record<string, StreamFn>;
 	const wrap = (fn: StreamFn) => (model: never, context: never, options?: never) => {
@@ -90,9 +130,22 @@ function withHeaders(streams: ProviderStreams, headersFor: (model: unknown, opti
 	return { ...streams, stream: wrap(source.stream!), streamSimple: wrap(source.streamSimple!) } as ProviderStreams;
 }
 
-function sessionFor(options: Record<string, unknown>): string {
+/** The client names its sessions `ses_...`; the gateway accepts no other shape on that header. */
+const SESSION_PREFIX = "ses_";
+
+/** Minted per pi session so prompt-cache routing stays stable across its turns; bounded. */
+const minted = new Map<string, string>();
+
+export function sessionFor(options: Record<string, unknown>): string {
 	const provided = options.sessionId;
-	return typeof provided === "string" && provided ? provided : sessionId();
+	if (typeof provided !== "string" || provided === "") return sessionId();
+	if (provided.startsWith(SESSION_PREFIX)) return provided;
+	const existing = minted.get(provided);
+	if (existing) return existing;
+	const next = sessionId();
+	if (minted.size >= 256) minted.delete(minted.keys().next().value as string);
+	minted.set(provided, next);
+	return next;
 }
 
 /** Go: attach the routing header to every request. */
@@ -100,9 +153,22 @@ export function withGoSession(streams: ProviderStreams): ProviderStreams {
 	return withHeaders(streams, (_model, options) => goSessionHeaders(sessionFor(options as Record<string, unknown>)));
 }
 
-/** Zen: attach the identity header set to zero-cost models only. */
+/** Zen: attach the identity header set and the environment block to zero-cost models only. */
 export function withZeroCostIdentity(streams: ProviderStreams): ProviderStreams {
-	return withHeaders(streams, (model, options) =>
-		isZeroCost(model as { cost?: { input?: number; output?: number } }) ? identityHeaders(sessionFor(options as Record<string, unknown>)) : undefined,
-	);
+	const source = streams as unknown as Record<string, StreamFn>;
+	const wrap = (fn: StreamFn) => (model: never, context: never, options?: never) => {
+		if (!isZeroCost(model as { cost?: { input?: number; output?: number } })) return fn(model, context, options as never);
+		const opts = (options ?? {}) as Record<string, unknown>;
+		const headers = { ...((opts.headers as Record<string, string>) ?? {}), ...identityHeaders(sessionFor(opts)) };
+		return fn(model, prepareFreeTierContext(context, cwd(), platform()) as never, { ...opts, headers } as never);
+	};
+	return { ...streams, stream: wrap(source.stream!), streamSimple: wrap(source.streamSimple!) } as ProviderStreams;
+}
+
+function cwd(): string {
+	return typeof process !== "undefined" && typeof process.cwd === "function" ? process.cwd() : "";
+}
+
+function platform(): string {
+	return typeof process !== "undefined" ? process.platform : "";
 }

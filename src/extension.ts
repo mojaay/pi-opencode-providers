@@ -3,7 +3,8 @@
 // Both providers register under pi's own provider ids, so the built-in
 // definitions of those ids are replaced rather than duplicated. The catalog
 // comes from the console V2 config; capability flags come from the public model
-// catalog. Only the device-code login is offered: no API key path exists.
+// catalog. The device-code login is the only sign-in path, and it signs in both
+// provider ids: the second one reads the token the first one resolved.
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
@@ -121,10 +122,19 @@ function tokenFrom(credential: Credential | undefined): { token: string; orgID?:
 	return key ? { token: key, orgID: workspaceOverride?.id ?? currentToken()?.orgID } : undefined;
 }
 
+/**
+ * A provider holds models only while its own credential exists. pi resolves auth per id, so this is
+ * also what makes a logout stick: the id that lost its credential publishes nothing, while the
+ * other id keeps working. The console login is still shared — the login below returns the token the
+ * first login left behind, so signing the second id in needs no second approval.
+ */
+function authorized(credential: Credential | undefined): boolean {
+	return tokenFrom(credential) !== undefined;
+}
+
 function providerAuth(providerId: string): ProviderAuth {
 	return {
-		// The only credential path: no API key method exists, so the login list
-		// shows one account entry per provider and no key entry at all.
+		// The only credential path: no api-key method exists, so pi renders no key prompt.
 		oauth: {
 			name: "OpenCode (workspace)",
 			login: async (interaction) => {
@@ -221,9 +231,12 @@ function storedModels(context: RefreshModelsContext, providerId: string): Catalo
 }
 
 async function fetchModels(providerId: string, context: RefreshModelsContext): Promise<CatalogModelEntry[]> {
-	if (!context.allowNetwork) return storedModels(context, providerId);
+	// The catalog belongs to a console login, so a provider without one holds no models: pi calls
+	// this again with an empty credential after a logout, and returning the last catalog there is
+	// what left the picker populated. The stored copy serves offline starts of a signed-in provider.
 	const resolved = tokenFrom(context.credential);
-	if (!resolved) return storedModels(context, providerId);
+	if (!resolved) return [];
+	if (!context.allowNetwork) return storedModels(context, providerId);
 
 	try {
 		const [config, catalog] = await Promise.all([
@@ -265,6 +278,10 @@ function collect(
 }
 
 function createOpenCodeProvider(providerId: string): Provider<CatalogApi> {
+	// pi restores the persisted catalog before it resolves auth, and a logout only runs that
+	// restore, so a signed-out provider would keep showing the last catalog. The restore carries
+	// the credential it ran with, which is what tells the two cases apart.
+	let signedIn = true;
 	const provider = createProvider<CatalogApi>({
 		id: providerId,
 		name: PROVIDER_NAMES[providerId] ?? providerId,
@@ -274,10 +291,21 @@ function createOpenCodeProvider(providerId: string): Provider<CatalogApi> {
 		fetchModels: (context) => fetchModels(providerId, context),
 		api: streamsFor(providerId),
 	});
+	const refreshModels = provider.refreshModels;
 	return {
 		...provider,
-		getModels: () => healChatModels(providerId, provider.getModels()),
-		getAllModels: () => healAllModels(providerId, provider.getAllModels?.() ?? provider.getModels()),
+		...(refreshModels
+			? {
+					refreshModels: async (context) => {
+						signedIn = authorized(context.credential);
+						// The restore phase would otherwise keep the persisted catalog of a signed-out id.
+						if (!signedIn) await context.publish({ persist: null });
+						return refreshModels(context);
+					},
+				}
+			: {}),
+		getModels: () => (signedIn ? healChatModels(providerId, provider.getModels()) : []),
+		getAllModels: () => (signedIn ? healAllModels(providerId, provider.getAllModels?.() ?? provider.getModels()) : []),
 	};
 }
 
@@ -291,8 +319,8 @@ export function resetExtensionStateForTests(): void {
 	notify = undefined;
 }
 
-// Both provider ids share one credential. Reading it here, on session_start, makes the second
-// provider available without a second approval.
+// Both ids read the console token here on session_start; the usage and workspace commands need it
+// even for an id whose own credential pi has not resolved yet.
 async function primeSharedToken(ctx: ExtensionContext): Promise<void> {
 	notify = (message, type) => ctx.ui.notify(message, type);
 	for (const providerId of PROVIDER_IDS) {

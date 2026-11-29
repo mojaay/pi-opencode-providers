@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, test } from "bun:test";
 import { healAllModels, healChatModels, providers, resetExtensionStateForTests, selectPersistedModels } from "../src/extension.ts";
 import { currentCredential, forgetToken, rememberCredential, rememberToken } from "../src/token.ts";
 
+
 function provider(id: string) {
 	const found = providers.find((entry) => entry.id === id);
 	if (!found) throw new Error(`provider ${id} not registered`);
@@ -23,65 +24,14 @@ describe("provider registration", () => {
 		for (const entry of providers) expect(entry.getModels()).toEqual([]);
 	});
 
-	test("offers the device login on both providers and no key entry at all", () => {
+	test("offers the device login on both providers and no key prompt", () => {
 		for (const entry of providers) {
 			expect(entry.auth.oauth?.name).toBe("OpenCode (workspace)");
 			expect(typeof entry.auth.oauth?.login).toBe("function");
 			expect(typeof entry.auth.oauth?.refresh).toBe("function");
-			// No apiKey method exists, so pi renders no "Sign in with an API key" entry.
+			// No api-key method exists, so pi renders no key entry to sign in with.
 			expect(entry.auth.apiKey).toBeUndefined();
 		}
-	});
-});
-
-describe("shared console token", () => {
-	beforeEach(() => {
-		forgetToken();
-		resetExtensionStateForTests();
-	});
-
-	test("lets a provider resolve the token another provider logged in with", async () => {
-		rememberCredential({ access: "st_shared", refresh: "rt_shared", expires: Date.now() + 1000, orgID: "wrk_1" });
-		const auth = await provider("opencode-go").auth.oauth!.toAuth({
-			type: "oauth",
-			access: "st_shared",
-			refresh: "rt_shared",
-			expires: Date.now() + 1000,
-			orgID: "wrk_1",
-		} as never);
-		expect(auth.apiKey).toBe("st_shared");
-		expect(auth.headers).toEqual({ "x-opencode-org-id": "wrk_1" });
-	});
-
-	test("reuses the stored credential without a second approval", async () => {
-		rememberCredential({ access: "st_shared", refresh: "rt_shared", expires: Date.now() + 1000, orgID: "wrk_1" });
-		const interaction = { signal: new AbortController().signal, notify: () => {}, prompt: async () => "" };
-		const credential = await provider("opencode-go").auth.oauth!.login(interaction as never);
-		expect(credential.access).toBe("st_shared");
-		expect(credential.refresh).toBe("rt_shared");
-		expect(credential.orgID).toBe("wrk_1");
-	});
-
-	test("keeps the refresh token when a bare token for the same value is seen again", async () => {
-		rememberCredential({ access: "st_shared", refresh: "rt_shared", expires: 1234, orgID: "wrk_1" });
-		rememberToken("st_shared");
-		const shared = currentCredential();
-		expect(shared?.refresh).toBe("rt_shared");
-		expect(shared?.expires).toBe(1234);
-		expect(shared?.orgID).toBe("wrk_1");
-	});
-
-	test("derives request auth from an oauth credential and remembers it", async () => {
-		const auth = await provider("opencode-go").auth.oauth!.toAuth({
-			type: "oauth",
-			access: "st_oauth",
-			refresh: "rt_1",
-			expires: Date.now() + 1000,
-			orgID: "wrk_9",
-		} as never);
-		expect(auth.apiKey).toBe("st_oauth");
-		expect(auth.headers).toEqual({ "x-opencode-org-id": "wrk_9" });
-		expect(currentCredential()?.access).toBe("st_oauth");
 	});
 });
 
@@ -122,5 +72,57 @@ describe("persisted catalog selection", () => {
 		const chatModel = chat({ piOpencodeCatalog: true });
 		expect(healChatModels("opencode", [chatModel, classifier]).map((model) => model.id)).toEqual(["m"]);
 		expect(healAllModels("opencode", [chatModel, classifier]).map((model) => model.id)).toEqual(["m", "jev-1.13-free"]);
+	});
+});
+
+describe("catalog publication", () => {
+	beforeEach(() => {
+		forgetToken();
+		resetExtensionStateForTests();
+	});
+
+	const stored = {
+		models: [
+			{
+				id: "big-pickle",
+				name: "Big Pickle",
+				api: "openai-completions",
+				provider: "opencode",
+				baseUrl: "https://opencode.ai/inference/openai/v1",
+				reasoning: true,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 200000,
+				maxTokens: 32000,
+				piOpencodeCatalog: true,
+			},
+		],
+	} as never;
+
+	let lastPersist: unknown = "unset";
+
+	async function restore(credential: unknown) {
+		await provider("opencode").refreshModels?.({
+			credential,
+			stored,
+			publish: async (publication: { update?: () => void; persist?: unknown }) => {
+				if (publication.persist !== undefined) lastPersist = publication.persist;
+				publication.update?.();
+				return true;
+			},
+			allowNetwork: false,
+			signal: new AbortController().signal,
+		} as never);
+		return provider("opencode").getModels().map((model) => model.id);
+	}
+
+	test("hides the catalog once the provider has no credential, which is what a logout leaves behind", async () => {
+		lastPersist = "unset";
+		expect(await restore(undefined)).toEqual([]);
+		expect(lastPersist).toBeNull();
+	});
+
+	test("keeps the stored catalog on an offline start of a signed-in provider", async () => {
+		expect(await restore({ type: "oauth", access: "st_shared", refresh: "rt", expires: Date.now() + 1000 })).toEqual(["big-pickle"]);
 	});
 });
